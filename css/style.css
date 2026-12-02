@@ -129,3 +129,15 @@ input.plain{font-size:1.1rem;letter-spacing:0;text-transform:none;text-align:lef
 .mvgrid input{font:inherit;padding:4px;border:2px solid var(--steel);border-radius:8px;text-align:center;width:100%}
 textarea{width:100%;font:inherit;font-size:1rem;min-height:84px;border:2px solid var(--steel);border-radius:10px;padding:8px}
 .flabel{font-weight:700;margin-top:12px}
+
+/* Save / open */
+.savewarn{display:none;background:#FFF6DB;border-radius:10px;padding:10px 12px;margin-top:10px;font-size:.95rem}
+.savewarn.on{display:block}
+.savewarn button{margin-top:8px;width:100%;padding:10px}
+.saverow{display:flex;align-items:center;gap:8px;background:var(--light);border-radius:12px;padding:10px 12px}
+.saverow .info{flex:1;min-width:0}
+.saverow .nm{font-weight:800;font-size:1.05rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.saverow button{padding:10px 12px;font-size:1rem}
+.saverow button.del{background:#fff}
+.saverow button.del.sure{background:#E23B3B;color:#fff}
+input.name{font-size:1.2rem;letter-spacing:0;text-transform:none;text-align:left}

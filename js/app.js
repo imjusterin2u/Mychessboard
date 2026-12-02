@@ -184,9 +184,10 @@ function commitMove(m){
 // ---------- Vs computer flow ----------
 function saveGame(){
   if(S.lesson){lessonSaveGame();return;}
+  cloudAutoSave();
   if(S.mode!=='cpu')return;
   if(S.over){store.del('game');return;}
-  store.set('game',{player:S.player,uci:S.uci,grades:S.grades,hintsUsed:S.hintsUsed});
+  store.set('game',{player:S.player,uci:S.uci,grades:S.grades,hintsUsed:S.hintsUsed,saveId:S.saveId,saveName:S.saveName});
 }
 function nextTurn(){
   var st=S.g.status();
@@ -403,6 +404,7 @@ function endGame(st){
     else html+='<p>Next game stays at Level '+S.level+' · '+LEVELS[S.level].name+'.</p>';
     if(!S.lesson)store.del('game');
   }
+  cloudAutoSave();
   html+='<div class="btns" style="margin-top:12px"><button id="reviewBtn">Look at the board</button><button class="primary" id="againBtn">Play again</button></div>';
   setStatus(title,reason);
   $('overBody').innerHTML=html;$('overModal').classList.add('open');
@@ -415,6 +417,11 @@ function endGame(st){
 var pickColor='w',pickLevel=S.level;
 function openNew(){
   pickLevel=S.level;$('coachToggle').checked=S.coach;updateLvLabel();
+  var w=$('newSaveWarn');
+  if(S.uci.length&&!S.over&&!S.saveId){
+    w.innerHTML='Your current game isn’t saved. Starting a new one will erase it.<button id="newSaveFirst">💾 Save it first</button>';
+    w.className='savewarn on';$('newSaveFirst').onclick=function(){$('newModal').classList.remove('open');openSave();};
+  }else w.className='savewarn';
   $('newModal').classList.add('open');
 }
 function updateLvLabel(){$('lvLabel').textContent='Level '+pickLevel+' · '+LEVELS[pickLevel].name;}
@@ -434,6 +441,7 @@ $('newStart').onclick=function(){
 function resetBoardState(){
   S.token++;S.g=new Chess();S.uci=[];S.sans=[];S.grades=[];S.hintsUsed=0;S.over=null;S.busy=false;S.paused=null;
   S.lastMove=null;S.hint=null;S.hintStage=0;S.threat=null;S.analysis=null;S.engineScore=0;clearSel();
+  S.saveId=null;S.saveName='';
   updateEval(0,'w');
 }
 function startGame(color){
@@ -479,11 +487,12 @@ function openTwo(){
 function closeTwo(){$('twoModal').classList.remove('open');}
 function twoMsg(t){var e=$('twoMsg');if(e)e.textContent=t;}
 function makeCode(){var A='ABCDEFGHJKMNPQRSTUVWXYZ23456789',s='';for(var i=0;i<4;i++)s+=A[Math.floor(Math.random()*A.length)];return s;}
-function createRoom(col){
+function createRoom(col,startMoves,save){
   twoMsg('Connecting…');
   initFirebase().then(function(db){
     var code=makeCode(),ref=db.ref('chessRooms/'+code),seats={};seats[col]=myId;
-    return ref.set({created:Date.now(),moves:'',seats:seats,game:1}).then(function(){enterRoom(code,col);
+    return ref.set({created:Date.now(),moves:startMoves||'',seats:seats,game:1}).then(function(){enterRoom(code,col);
+      if(save){S.saveId=save.id;S.saveName=save.name;store.set('room',{code:code,col:col,saveId:save.id,saveName:save.name});}
       $('twoBody').innerHTML='<h2>Game created!</h2><p>On the other device, tap <b>📱 Two devices</b> and enter this code:</p><div class="code">'+code+'</div>'+
         '<p class="small">You are '+colorName(col)+'. Leave this open — the game starts when they join.</p><div class="btns"><button class="primary wide" id="twoClose">OK</button></div>';
       $('twoClose').onclick=closeTwo;});
@@ -511,7 +520,7 @@ function enterRoom(code,col){
     var r=snap.val();if(!r){setCoach('This game was closed.');return;}
     var seats=r.seats||{};
     var mine=seats.w===myId?'w':seats.b===myId?'b':S.player;
-    if(mine!==S.player){S.player=mine;store.set('room',{code:code,col:mine});}
+    if(mine!==S.player){S.player=mine;store.set('room',{code:code,col:mine,saveId:S.saveId,saveName:S.saveName});}
     S.room.oppHere=!!seats[opp(S.player)];
     syncMoves(r.moves?r.moves.split(' '):[],r.game||1);
   });
@@ -533,7 +542,7 @@ function syncMoves(list,gameNo){
   if(!keepCommon){var st=S.g.stack;S.lastMove=st.length?st[st.length-1].m:null;S.over=null;}
   clearSel();S.hint=null;S.hintStage=0;S.analysis=null;S.threat=null;
   var res=S.g.status();if(res.over){render();endGame(res);return;}
-  onlineStatus();render();
+  onlineStatus();render();cloudAutoSave();
   // background analysis for the eval bar and hints
   var ply=S.uci.length;analyze(2,500).then(function(r){if(ply===S.uci.length&&r.length){S.analysis=r;updateEval(r[0].score,S.g.turn);}});
 }
@@ -562,6 +571,122 @@ function onlineRematch(){
   // swap colors for the rematch
 }
 
+
+// ---------- Saved games ----------
+// Stored in Firebase under chessRooms/_saves/ID so they show up on every device.
+// Without Firebase they are kept on this device only.
+function escH(t){return String(t).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function sMsg(t){var e=$('saveMsg');if(e)e.textContent=t;}
+function closeSave(){$('saveModal').classList.remove('open');}
+function showToast(t){if(typeof toast==='function')toast(t);else setCoach(t);}
+var saveDB={
+  cloud:function(){return !!FIREBASE_CONFIG;},
+  list:function(){
+    if(!this.cloud())return Promise.resolve(store.get('saves',{}));
+    return initFirebase().then(function(db){return db.ref('chessRooms/_saves').once('value');}).then(function(snap){return snap.val()||{};});
+  },
+  put:function(id,obj){
+    if(!this.cloud()){var all=store.get('saves',{});all[id]=obj;store.set('saves',all);return Promise.resolve();}
+    return initFirebase().then(function(db){return db.ref('chessRooms/_saves/'+id).set(obj);});
+  },
+  del:function(id){
+    if(!this.cloud()){var all=store.get('saves',{});delete all[id];store.set('saves',all);return Promise.resolve();}
+    return initFirebase().then(function(db){return db.ref('chessRooms/_saves/'+id).remove();});
+  }
+};
+function saveSnapshot(){
+  return{name:S.saveName||'Chess game',mode:S.mode==='online'?'online':'cpu',player:S.player,uci:S.uci.join(' '),
+    level:S.level,grades:S.grades||[],hintsUsed:S.hintsUsed||0,over:S.over?S.over.result:null,savedAt:Date.now()};
+}
+var autoT=null;
+function cloudAutoSave(){
+  if(!S.saveId||S.lesson)return;
+  clearTimeout(autoT);
+  autoT=setTimeout(function(){if(S.saveId)saveDB.put(S.saveId,saveSnapshot()).catch(function(){});},700);
+}
+function openSave(){
+  if(S.lesson)return;
+  var where=saveDB.cloud()?'It will show up in <b>📂 Saved games</b> on any device.':'It is kept on this device.';
+  $('saveBody').innerHTML='<h2>💾 Save this game</h2>'+
+    '<div>Name it (a student’s name works well):</div>'+
+    '<input type="text" class="name" id="saveName" maxlength="40" placeholder="e.g. Sam – Tuesday" value="'+escH(S.saveName||'')+'">'+
+    '<p class="small">'+where+' Once saved, it keeps saving itself after every move.</p>'+
+    '<div class="btns"><button id="saveCancel">Cancel</button><button class="primary" id="saveGo">Save</button></div>'+
+    '<div class="small" id="saveMsg" style="margin-top:8px"></div>';
+  $('saveModal').classList.add('open');
+  $('saveCancel').onclick=closeSave;
+  $('saveGo').onclick=doSave;
+  $('saveName').addEventListener('keydown',function(e){if(e.key==='Enter')doSave();});
+  setTimeout(function(){$('saveName').focus();},50);
+}
+function doSave(){
+  var nm=($('saveName').value||'').trim();
+  if(!nm){sMsg('Type a name first.');return;}
+  if(nm!==S.saveName||!S.saveId)S.saveId=S.saveId&&nm===S.saveName?S.saveId:('g'+Date.now().toString(36)+Math.random().toString(36).slice(2,6));
+  S.saveName=nm;sMsg('Saving…');
+  saveDB.put(S.saveId,saveSnapshot()).then(function(){
+    saveGame();if(S.mode==='online'&&S.room)store.set('room',{code:S.room.code,col:S.player,saveId:S.saveId,saveName:S.saveName});
+    closeSave();showToast('💾 Saved as “'+nm+'”');setCoach('💾 Saved as <b>'+escH(nm)+'</b>. It keeps saving itself after every move.');
+  }).catch(function(e){sMsg('Could not save. Check the internet connection. ('+(e&&e.message||e)+')');});
+}
+function describeSave(v){
+  var n=v.uci?v.uci.split(' ').length:0,moves=Math.ceil(n/2);
+  var who=v.mode==='online'?'Two devices':'vs computer · Level '+(v.level||3);
+  var d=new Date(v.savedAt||0),when=d.toLocaleDateString(undefined,{month:'short',day:'numeric'})+' '+d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'});
+  return who+' · '+colorName(v.player||'w')+' · '+moves+(moves===1?' move':' moves')+(v.over?' · finished':'')+' · '+when;
+}
+function openSaved(){
+  if(S.lesson)return;
+  $('saveBody').innerHTML='<h2>📂 Saved games</h2><div class="slist" id="saveList"><div class="small">Loading…</div></div>'+
+    '<div class="btns" style="margin-top:12px"><button class="wide" id="saveCancel">Close</button></div>';
+  $('saveModal').classList.add('open');$('saveCancel').onclick=closeSave;
+  saveDB.list().then(function(all){
+    var ids=Object.keys(all||{}).sort(function(a,b){return (all[b].savedAt||0)-(all[a].savedAt||0);});
+    var box=$('saveList');
+    if(!ids.length){box.innerHTML='<div class="small">No saved games yet. Use <b>💾 Save</b> during a game.</div>';return;}
+    box.innerHTML='';
+    ids.forEach(function(id){
+      var v=all[id],row=document.createElement('div');row.className='saverow';
+      row.innerHTML='<div class="info"><div class="nm">'+escH(v.name||'Chess game')+(id===S.saveId?' <span class="small">(open now)</span>':'')+'</div><div class="small">'+escH(describeSave(v))+'</div></div>'+
+        '<button class="primary">Open</button><button class="del" aria-label="Delete">🗑</button>';
+      var bs=row.querySelectorAll('button');
+      bs[0].onclick=function(){openSaveGame(id,v);};
+      bs[1].onclick=function(){
+        if(!bs[1].classList.contains('sure')){bs[1].classList.add('sure');bs[1].textContent='Delete?';return;}
+        saveDB.del(id).then(function(){if(S.saveId===id){S.saveId=null;S.saveName='';saveGame();}row.remove();
+          if(!$('saveList').children.length)$('saveList').innerHTML='<div class="small">No saved games yet.</div>';});
+      };
+      box.appendChild(row);
+    });
+  }).catch(function(e){$('saveList').innerHTML='<div class="small">Could not load saved games. Check the internet connection.</div>';});
+}
+function openSaveGame(id,v){
+  var list=v.uci?String(v.uci).split(' '):[];
+  if(v.mode==='online'){
+    // start a fresh two-device room from where the game left off
+    leaveRoom();
+    $('saveModal').classList.remove('open');
+    $('twoBody').innerHTML='<h2>Opening “'+escH(v.name)+'”</h2><div class="small" id="twoMsg">Connecting…</div>';
+    $('twoModal').classList.add('open');
+    createRoom(v.player||'w',list.join(' '),{id:id,name:v.name});
+    return;
+  }
+  leaveRoom();
+  S.mode='cpu';resetBoardState();S.player=v.player||'w';
+  if(v.level){S.level=v.level;store.set('level',S.level);}
+  for(var i=0;i<list.length;i++){var m=S.g.findUci(list[i]);if(!m)break;applyMove(m);}
+  S.grades=v.grades||[];S.hintsUsed=v.hintsUsed||0;S.saveId=id;S.saveName=v.name||'';
+  closeSave();sizeBoard();
+  var st=S.g.status();
+  if(st.over){ // finished game: show it without counting the result again
+    S.over=st;var t=st.result==='1/2-1/2'?'Draw':((st.result==='1-0')===(S.player==='w')?'You won this one':'The computer won this one');
+    setStatus(t,'By '+st.reason+'.');setCoach('📂 Opened <b>'+escH(v.name)+'</b> (finished game). Tap <b>New game</b> to play again.');
+    store.del('game');render();return;
+  }
+  setCoach('📂 Opened <b>'+escH(v.name)+'</b>. Pick up where you left off!');
+  saveGame();nextTurn();
+}
+
 // ---------- Keyboard ----------
 document.addEventListener('keydown',function(e){
   if(document.querySelector('.modal-bg.open'))return;
@@ -587,6 +712,8 @@ $('undoBtn').onclick=takeBack;
 $('newBtn').onclick=openNew;
 $('twoBtn').onclick=openTwo;
 $('lessonBtn').onclick=function(){lessonPickRole();};
+$('saveBtn').onclick=function(){openSave();};
+$('openBtn').onclick=function(){openSaved();};
 
 // ---------- Start ----------
 (function boot(){
@@ -595,14 +722,14 @@ $('lessonBtn').onclick=function(){lessonPickRole();};
   if(ls&&FIREBASE_CONFIG){document.addEventListener('DOMContentLoaded',function(){lessonResume(ls);});return;}
   var room=store.get('room',null);
   if(room&&FIREBASE_CONFIG){
-    initFirebase().then(function(){enterRoom(room.code,room.col);}).catch(function(){store.del('room');startGame('w');});
+    initFirebase().then(function(){enterRoom(room.code,room.col);if(room.saveId){S.saveId=room.saveId;S.saveName=room.saveName||'';store.set('room',room);}}).catch(function(){store.del('room');startGame('w');});
     return;
   }
   var saved=store.get('game',null);
   if(saved&&saved.uci){
     S.mode='cpu';resetBoardState();S.player=saved.player;
     try{for(var i=0;i<saved.uci.length;i++)applyMove(S.g.findUci(saved.uci[i]));}catch(e){startGame('w');return;}
-    S.grades=saved.grades||[];S.hintsUsed=saved.hintsUsed||0;
+    S.grades=saved.grades||[];S.hintsUsed=saved.hintsUsed||0;S.saveId=saved.saveId||null;S.saveName=saved.saveName||'';
     setCoach('Welcome back! Your game was saved.');
     nextTurn();
   }else startGame('w');
